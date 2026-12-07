@@ -2,6 +2,9 @@
 验证 115 存储客户端的文件操作映射与递归监控快照。
 """
 
+import hashlib
+import mmap
+import os
 from pathlib import Path
 from threading import Lock
 from types import SimpleNamespace
@@ -9,9 +12,11 @@ from typing import Any, Optional
 from unittest.mock import Mock, patch
 
 import pytest
+from cryptography.hazmat.primitives import hashes
 
 from app.application.transfer.execution import TransferExecutionConflictError
 from app.modules.filemanager.module import FileManagerModule
+from app.modules.filemanager.storages import u115 as u115_module
 from app.modules.filemanager.storages.local import LocalStorage
 from app.modules.filemanager.storages.u115 import U115Pan
 from app.modules.filemanager.transhandler import TransHandler
@@ -34,11 +39,11 @@ def _target_dir() -> FileItem:
     )
 
 
-def _fake_sha1(*_args, **_kwargs) -> str:
+def _fake_sha1(*_args, **_kwargs) -> tuple[str, str]:
     """
-    返回固定 SHA1，避免单测重复计算文件哈希。
+    返回固定的完整与前缀 SHA1，避免单测重复计算文件哈希。
     """
-    return "sha1"
+    return "sha1", "sha1"
 
 
 def _fake_request_api(_method, endpoint, *_args, **_kwargs):
@@ -107,9 +112,11 @@ def _build_storage() -> U115Pan:
     构造跳过初始化流程的 115 存储实例。
     """
     storage = object.__new__(U115Pan)
-    storage._calc_sha1 = _fake_sha1
+    storage._calc_upload_sha1 = _fake_sha1
     storage.get_item = lambda _path: None
     storage._request_api = _fake_request_api
+    storage._limit_lock = Lock()
+    storage._limit_until = 0.0
     return storage
 
 
@@ -212,6 +219,165 @@ def test_instant_upload_move_uses_exact_bytes_before_deleting_source(
         assert item.size == file_size
         assert item.fileid == "200"
         assert not local_file.exists()
+
+
+def _rapid_info(file_id: str = "200", size_byte: Any = 5, **overrides: Any) -> dict[str, Any]:
+    """
+    构造秒传后按文件标识查询到的文件详情。
+    """
+    return {
+        "file_id": file_id,
+        "file_category": "1",
+        "file_name": "Test.Show.S01E01.mkv",
+        "pick_code": "pickcode",
+        "size": "5 B",
+        "size_byte": size_byte,
+        "utime": 1,
+        **overrides,
+    }
+
+
+def _rapid_upload(
+    tmp_path, monkeypatch, info_responses: list[Any], *,
+    path_item: Optional[FileItem] = None, file_id: Optional[str] = "200",
+) -> tuple[Optional[FileItem], list[float], list[str]]:
+    """
+    执行一次秒传上传，按顺序返回文件详情并记录等待秒数与接口调用。
+    """
+    local_file = tmp_path / "Test.Show.S01E01.mkv"
+    local_file.write_bytes(b"movie")
+    responses = iter(info_responses)
+    sleeps: list[float] = []
+    calls: list[str] = []
+
+    def request_api(method, endpoint, *_args, **_kwargs):
+        """
+        秒传初始化后按调用顺序返回预设详情。
+        """
+        calls.append(f"{method} {endpoint}")
+        if endpoint == "/open/upload/init":
+            return {"state": True, "data": {"status": 2, "file_id": file_id}}
+        assert (method, endpoint) == ("GET", "/open/folder/get_info")
+        return next(responses)
+
+    storage = _build_storage()
+    storage._request_api = request_api
+    storage.get_item = lambda _path: calls.append("get_item") or path_item
+    monkeypatch.setattr("app.modules.filemanager.storages.u115.time.sleep", sleeps.append)
+    return storage.upload(_target_dir(), local_file), sleeps, calls
+
+
+def test_rapid_upload_confirmed_on_first_attempt_does_not_sleep(tmp_path, monkeypatch):
+    """
+    秒传详情首次即可见时立即返回，不再固定等待。
+    """
+    item, sleeps, calls = _rapid_upload(tmp_path, monkeypatch, [_rapid_info()])
+
+    assert sleeps == []
+    assert calls == ["POST /open/upload/init", "GET /open/folder/get_info"]
+    assert item == FileItem(
+        storage="u115", fileid="200",
+        path="/library/Test Show (2026)/Season 1/Test.Show.S01E01.mkv",
+        type="file", name="Test.Show.S01E01.mkv", basename="Test.Show.S01E01",
+        extension="mkv", pickcode="pickcode", size=5, modify_time=1,
+    )
+
+
+@pytest.mark.parametrize(("misses", "expected_sleeps"), [(1, [0.25]), (2, [0.25, 0.5])])
+def test_rapid_upload_retries_with_short_backoff(tmp_path, monkeypatch, misses, expected_sleeps):
+    """
+    秒传详情暂不可见时只按短退避重试，确认后立即返回。
+    """
+    item, sleeps, _calls = _rapid_upload(
+        tmp_path, monkeypatch, [None] * misses + [_rapid_info()],
+    )
+
+    assert sleeps == expected_sleeps
+    assert item is not None and item.fileid == "200" and item.size == 5
+
+
+@pytest.mark.parametrize("unconfirmed", [
+    None, {}, _rapid_info(file_id="999"), _rapid_info(file_category="0"), _rapid_info(size_byte=6),
+])
+def test_rapid_upload_falls_back_to_built_item_after_all_attempts(tmp_path, monkeypatch, unconfirmed):
+    """
+    重试用尽仍无法确认时，按目标路径查询失败后构造与旧版相同的临时文件项。
+    """
+    item, sleeps, calls = _rapid_upload(tmp_path, monkeypatch, [unconfirmed] * 4)
+    local_file = tmp_path / "Test.Show.S01E01.mkv"
+
+    assert sleeps == [0.25, 0.5, 1.0]
+    assert sum(sleeps) <= 2
+    assert calls.count("GET /open/folder/get_info") == 4
+    assert calls[-1] == "get_item"
+    assert item == FileItem(
+        storage="u115", path="/library/Test Show (2026)/Season 1/Test.Show.S01E01.mkv",
+        type="file", name="Test.Show.S01E01.mkv", basename="Test.Show.S01E01",
+        extension="mkv", size=5, modify_time=local_file.stat().st_mtime,
+    )
+
+
+def test_rapid_upload_prefers_path_lookup_when_id_is_not_confirmed(tmp_path, monkeypatch):
+    """
+    按标识确认失败后仍沿用按目标路径查询的结果。
+    """
+    path_item = FileItem(storage="u115", path="/x/Test.Show.S01E01.mkv", type="file", fileid="300")
+
+    item, _sleeps, _calls = _rapid_upload(tmp_path, monkeypatch, [None] * 4, path_item=path_item)
+
+    assert item is path_item
+
+
+def test_rapid_upload_without_file_id_skips_confirmation(tmp_path, monkeypatch):
+    """
+    秒传未返回文件标识时不等待，直接按目标路径查询。
+    """
+    _item, sleeps, calls = _rapid_upload(tmp_path, monkeypatch, [], file_id=None)
+
+    assert sleeps == []
+    assert calls == ["POST /open/upload/init", "get_item"]
+
+
+def test_rapid_upload_pending_size_uses_local_exact_bytes(tmp_path, monkeypatch):
+    """
+    同一文件的大小始终未填充时，保留远端标识并以本地精确字节数补全。
+    """
+    item, sleeps, calls = _rapid_upload(tmp_path, monkeypatch, [_rapid_info(size_byte=0)] * 4)
+
+    assert sleeps == [0.25, 0.5, 1.0]
+    assert "get_item" not in calls
+    assert item is not None and item.fileid == "200" and item.pickcode == "pickcode" and item.size == 5
+
+
+def test_rapid_upload_stops_confirming_during_risk_cooldown(tmp_path, monkeypatch):
+    """
+    风控冷却期间不再追加确认查询或等待，直接返回临时文件项。
+    """
+    local_file = tmp_path / "Test.Show.S01E01.mkv"
+    local_file.write_bytes(b"movie")
+    sleeps: list[float] = []
+    calls: list[str] = []
+    storage = _build_storage()
+
+    def request_api(method, endpoint, *_args, **_kwargs):
+        """
+        首次确认查询触发风控冷却。
+        """
+        calls.append(f"{method} {endpoint}")
+        if endpoint == "/open/upload/init":
+            return {"state": True, "data": {"status": 2, "file_id": "200"}}
+        storage._limit_until = 2**40
+        return None
+
+    storage._request_api = request_api
+    storage.get_item = lambda _path: calls.append("get_item")
+    monkeypatch.setattr("app.modules.filemanager.storages.u115.time.sleep", sleeps.append)
+
+    item = storage.upload(_target_dir(), local_file)
+
+    assert sleeps == []
+    assert calls == ["POST /open/upload/init", "GET /open/folder/get_info"]
+    assert item is not None and item.fileid is None and item.size == 5
 
 
 def test_upload_requires_review_when_complete_callback_reports_failure(tmp_path):
@@ -678,3 +844,104 @@ def test_poll_dispatches_old_mtime_file_from_empty_baseline_once(
     assert dispatcher.handle_file.call_args.kwargs["fileid"] == "101"
     assert poller.poll("u115", [state.root]) == 1
     dispatcher.handle_file.assert_called_once()
+
+
+def _legacy_sha1(filepath: Path, size: Optional[int] = None) -> str:
+    """
+    重现改造前基于 cryptography 的完整或前缀 SHA1 计算，作为兼容基准。
+    """
+    sha1 = hashes.Hash(hashes.SHA1())
+    with open(filepath, "rb") as f:
+        if size:
+            sha1.update(f.read(size))
+        else:
+            while chunk := f.read(8192):
+                sha1.update(chunk)
+    return sha1.finalize().hex()
+
+
+@pytest.mark.parametrize("preid_bytes", [100, 4096, 10_000_000])
+def test_upload_sha1_pair_matches_legacy_full_and_prefix(tmp_path, monkeypatch, preid_bytes):
+    """
+    单遍计算的完整与前缀 SHA1 与改造前逐次计算的小写十六进制结果一致。
+    """
+    local_file = tmp_path / "sample.mkv"
+    local_file.write_bytes(hashlib.sha256(b"u115").digest() * 40_000)
+    monkeypatch.setattr(u115_module, "U115_UPLOAD_PREID_BYTES", preid_bytes)
+
+    file_sha1, file_preid = U115Pan._calc_upload_sha1(local_file)
+
+    assert file_sha1 == _legacy_sha1(local_file)
+    assert file_preid == _legacy_sha1(local_file, preid_bytes)
+
+
+def test_default_preid_covers_first_128_mib():
+    """
+    preid 仍取文件前 128 MiB。
+    """
+    assert u115_module.U115_UPLOAD_PREID_BYTES == 128 * 1024 * 1024
+
+
+def test_upload_drops_page_cache_of_each_completed_part(tmp_path, monkeypatch):
+    """
+    每个分片确认上传后回收其已读页缓存，关闭文件时回收整个文件，分片内容保持不变。
+    """
+    page = mmap.PAGESIZE
+    part_size = 3 * page + 100
+    # 末片跨越页边界，使每个分片确认后都有新的整页可回收
+    content = (hashlib.sha256(b"parts").digest() * (3 * part_size))[: 3 * part_size + 2 * page]
+    local_file = tmp_path / "Test.Show.S01E04.mkv"
+    local_file.write_bytes(content)
+    events: list[tuple[Any, ...]] = []
+
+    def record(_fd: int, offset: int, length: int, advice: int) -> None:
+        """
+        记录页缓存建议调用。
+        """
+        events.append(("fadvise", offset, length, advice))
+
+    monkeypatch.setattr(os, "posix_fadvise", record, raising=False)
+    monkeypatch.setattr(os, "POSIX_FADV_SEQUENTIAL", 2, raising=False)
+    monkeypatch.setattr(os, "POSIX_FADV_DONTNEED", 4, raising=False)
+
+    class ReadingBucket(_FakeBucket):
+        """
+        像 OSS SDK 一样读完分片数据的伪造 Bucket。
+        """
+
+        def upload_part(self, _object_name, _upload_id, part_number, data):
+            """
+            读取分片数据并记录。
+            """
+            events.append(("part", part_number, data.read()))
+            return SimpleNamespace(etag=f"etag-{part_number}")
+
+    storage = _build_storage()
+    with patch("oss2.determine_part_size", return_value=part_size), patch(
+        "oss2.StsAuth", return_value=object()
+    ), patch("oss2.Bucket", ReadingBucket), patch(
+        "app.modules.filemanager.storages.u115.transfer_process",
+        return_value=lambda _progress: None,
+    ):
+        assert storage.upload(_target_dir(), local_file) is not None
+
+    parts = [event for event in events if event[0] == "part"]
+    assert b"".join(event[2] for event in parts) == content
+    assert [len(event[2]) for event in parts] == [part_size, part_size, part_size, len(content) - 3 * part_size]
+    assert events[0] == ("fadvise", 0, 0, 2)
+    assert events[-1] == ("fadvise", 0, 0, 4)
+    dropped_after_parts = []
+    consumed = 0
+    for index, event in enumerate(events):
+        if event[0] != "part":
+            continue
+        consumed += len(event[2])
+        follow = events[index + 1]
+        assert follow[0] == "fadvise" and follow[3] == 4
+        assert follow[1] % page == 0 and follow[2] % page == 0
+        dropped_after_parts.append((follow[1], follow[1] + follow[2]))
+        assert follow[1] + follow[2] == consumed // page * page
+    # 回收区间首尾相接，覆盖每个已完成分片
+    assert dropped_after_parts[0][0] == 0
+    for previous, current in zip(dropped_after_parts, dropped_after_parts[1:]):
+        assert previous[1] == current[0]
