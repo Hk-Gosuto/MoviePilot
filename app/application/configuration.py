@@ -8,7 +8,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal, Optional, Protocol, TypeVar, cast
+from typing import TYPE_CHECKING, Any, Literal, Optional, Protocol, TypeVar
 from urllib.parse import urlsplit
 
 from app.application.database import AsyncDatabaseExecutor
@@ -387,6 +387,8 @@ class ChainRuntimeConfig:
     :param data_cleanup_transfer_history_days: 整理历史表保留天数，0为不清理
     :param data_cleanup_download_failure_days: 下载失败冷却记录保留天数，0为不清理
     :param data_cleanup_subscribe_history_days: 订阅完成历史保留天数，0为不清理
+    :param data_cleanup_subscribe_activity_empty_days: 空跑订阅轮次保留天数，0为不清理
+    :param data_cleanup_subscribe_activity_days: 其他终态订阅轮次保留天数，0为不清理
     :param data_cleanup_agent_chat_days: Agent 会话历史保留天数，0为不清理
     :param data_cleanup_agent_task_run_days: Agent 定时任务运行历史保留天数，0为不清理
     :param data_cleanup_outbox_completed_days: Outbox 已完成记录保留天数，0为不清理
@@ -483,6 +485,8 @@ class ChainRuntimeConfig:
     data_cleanup_transfer_history_days: Any = 0
     data_cleanup_download_failure_days: Any = 0
     data_cleanup_subscribe_history_days: Any = 0
+    data_cleanup_subscribe_activity_empty_days: Any = 0
+    data_cleanup_subscribe_activity_days: Any = 0
     data_cleanup_agent_chat_days: Any = 0
     data_cleanup_agent_task_run_days: Any = 0
     data_cleanup_outbox_completed_days: Any = 0
@@ -741,6 +745,10 @@ class SystemConfigService:
         """
         在写入和配置事件发布前返回同一份规范化配置值。
         """
+        if key in (SystemConfigKey.NotificationTemplates, SystemConfigKey.NotificationTemplates.value):
+            from app.application.messaging.template.render import validate_templates
+
+            value = validate_templates(value)
         if self._value_normalizer is None:
             return value
         return self._value_normalizer(key, value)
@@ -790,12 +798,28 @@ class SystemConfigService:
         :param mutation: 根据最新值返回业务结果和新值的纯变更回调
         :return: 事务提交后返回变更回调的业务结果
         """
-        def apply(_session: Any, current: Any) -> tuple[T, Any]:
+        result, _ = self.update_atomically_with_normalized_value(key, mutation)
+        return result
+
+    def update_atomically_with_normalized_value(
+        self,
+        key: Any,
+        mutation: Callable[[Any], tuple[T, Any]],
+    ) -> tuple[T, Any]:
+        """
+        在同一短事务中返回业务结果及确切提交的新配置值。
+
+        :param key: 系统配置键
+        :param mutation: 根据事务内旧值返回业务结果和待规范化的新值
+        :return: 业务结果及交给持久化端口的规范化值
+        """
+        def apply(_session: Any, current: Any) -> tuple[tuple[T, Any], Any]:
             """
-            把不暴露数据库会话的应用层 mutation 适配到底层原子仓储。
+            在写锁内规范化候选值，使提交与变更结果使用同一份配置。
             """
             result, value = mutation(current)
-            return result, self.normalize_value(key, value)
+            normalized = self.normalize_value(key, value)
+            return (result, normalized), normalized
 
         return self._writer.update_atomically(key, apply)
 
@@ -811,9 +835,24 @@ class SystemConfigService:
         :param mutation: 根据最新值返回业务结果和新值的纯变更回调
         :return: 事务提交后返回变更回调的业务结果
         """
+        result, _ = await self.async_update_atomically_with_normalized_value(key, mutation)
+        return result
+
+    async def async_update_atomically_with_normalized_value(
+        self,
+        key: Any,
+        mutation: Callable[[Any], tuple[T, Any]],
+    ) -> tuple[T, Any]:
+        """
+        在线程化短事务内更新配置并返回规范化的提交值。
+
+        :param key: 系统配置键
+        :param mutation: 根据事务内旧值返回业务结果和待规范化的新值
+        :return: 业务结果及交给持久化端口的规范化值
+        """
         if self._async_executor is None:
             raise RuntimeError("系统配置异步数据库执行端口尚未配置")
-        return cast(T, await self._async_executor.run(partial(self.update_atomically, key, mutation)))
+        return await self._async_executor.run(partial(self.update_atomically_with_normalized_value, key, mutation))
 
     async def async_publish_committed_change(self, key: SystemConfigKey) -> None:
         """
