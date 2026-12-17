@@ -406,6 +406,16 @@
       "group": "data_cleanup",
       "source_file": "app/runtime/config.py"
     },
+    "DATA_CLEANUP_SUBSCRIBE_ACTIVITY_DAYS": {
+      "description": "其他终态订阅轮次保留天数，0为不清理",
+      "group": "data_cleanup",
+      "source_file": "app/runtime/config.py"
+    },
+    "DATA_CLEANUP_SUBSCRIBE_ACTIVITY_EMPTY_DAYS": {
+      "description": "空跑订阅轮次保留天数，0为不清理",
+      "group": "data_cleanup",
+      "source_file": "app/runtime/config.py"
+    },
     "DATA_CLEANUP_SUBSCRIBE_HISTORY_DAYS": {
       "description": "订阅完成历史保留天数，0为不清理",
       "group": "data_cleanup",
@@ -1573,6 +1583,16 @@
       "enum_name": "MountedLocalDiskDeleteEmptyDirs",
       "source_file": "app/schemas/types.py"
     },
+    "MusicIndexerSites": {
+      "description": "音乐资源搜索站点范围，留空时使用全部支持音乐的启用站点",
+      "enum_name": "MusicIndexerSites",
+      "source_file": "app/schemas/types.py"
+    },
+    "MusicRssSites": {
+      "description": "音乐订阅站点范围，留空时使用全部支持音乐的启用站点",
+      "enum_name": "MusicRssSites",
+      "source_file": "app/schemas/types.py"
+    },
     "NativePasskeyInstanceUrls": {
       "description": "管理员在官方 App 中明确确认的原生通行密钥实例入口",
       "enum_name": "NativePasskeyInstanceUrls",
@@ -1594,7 +1614,7 @@
       "source_file": "app/schemas/types.py"
     },
     "NotificationTemplates": {
-      "description": "通知消息格式模板",
+      "description": "通知文字模板对象；键为四个通知场景、pluginMessage 或 pluginMessage:<插件ID>，值仅 title/text/rich_message，省略继承默认，空字符串清空；插件覆盖与 pluginMessage 逐字段合并；保存必须携带 expected_revision",
       "enum_name": "NotificationTemplates",
       "source_file": "app/schemas/types.py"
     },

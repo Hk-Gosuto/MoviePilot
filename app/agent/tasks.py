@@ -21,6 +21,7 @@ from app.chain.agent import AgentChain
 from app.foundation.identity import SYSTEM_INTERNAL_USER_ID
 from app.runtime.log import logger
 from app.runtime.settings import get_runtime_setting
+from app.schemas.exception import NotificationDeliveryError
 from app.schemas.message import Message
 from app.schemas.types import MessageType
 
@@ -143,6 +144,7 @@ class AgentTaskOwner(AgentLifecycleOwner):
                 allow_message_tools=True,
                 wait_for_completion=True,
                 scheduled_run_id=run.run_id,
+                scheduled_origin_chat_id=run.original_chat_id,
                 execution_user_id=user.id,
                 execution_user_identity=user.notification_identity,
                 authorization_id=run.execution_authorization_id,
@@ -196,7 +198,7 @@ class AgentTaskOwner(AgentLifecycleOwner):
     @staticmethod
     async def _report_channel_task_failure(run: AgentTaskRunSnapshot, result: str) -> None:
         """
-        仅向仍有定时权限的原执行者发送任务失败信息。
+        复核原执行者的定时权限后，按任务投递规则发送失败信息。
         """
         from app.application.security.authorization import get_channel_authorization
 
@@ -208,10 +210,14 @@ class AgentTaskOwner(AgentLifecycleOwner):
                 "db", service.prepare_task_result,
                 Message(mtype=MessageType.Agent, title=f"定时任务执行失败：{run.name}", text=result, save_history=False),
                 run.execution_authorization_id, run.execution_user_id, run.execution_user_identity,
+                origin_chat_id=run.original_chat_id,
             )
         except PermissionError:
             return
-        await AgentChain().async_post_message(message)
+        try:
+            await AgentChain().async_post_message(message)
+        except NotificationDeliveryError as error:
+            logger.error(f"定时任务结果通知投递失败：{error}")
 
     @staticmethod
     def _build_heartbeat_prompt() -> str:
