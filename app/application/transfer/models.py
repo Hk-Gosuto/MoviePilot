@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import hashlib
+from collections.abc import Mapping
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -819,6 +820,10 @@ class TransferTask(OptionalMediaIdentityMixin, _ApplicationModel):
     media_source: Optional[MediaSource] = Field(default=None, description='显式指定的媒体来源；None 表示自动选择')
     media_id: Optional[str] = Field(default=None, description='指定来源中的原生媒体标识；None 表示自动识别')
     mtype: Optional[MediaType] = Field(default=None, description='限定的媒体类型；None 表示未限定')
+    episode_format: Optional[str] = Field(default=None, description='手动整理指定的集数定位模板；未指定时为 None')
+    episode_detail: Optional[str] = Field(default=None, description='手动整理指定的集数；未指定时为 None')
+    episode_offset: Optional[str] = Field(default=None, description='手动整理指定的集数偏移表达式；未指定时为 None')
+    episode_part: Optional[str] = Field(default=None, description='手动整理指定的分段标识；未指定时为 None')
     target_directory: Optional[TransferDirectoryConf] = Field(default=None, description='指定的目标资源目录配置；None 使用目录匹配规则')
     target_storage: Optional[str] = Field(default=None, description='指定的目标存储标识；None 使用选定目录的存储')
     target_path: Optional[Path] = Field(default=None, description='指定的目标路径；None 按规划规则生成')
@@ -1032,6 +1037,8 @@ class TransferTask(OptionalMediaIdentityMixin, _ApplicationModel):
         dicts["meta"] = _domain_to_dict(self.meta) if self.meta else None
         dicts["mediainfo"] = _domain_to_dict(self.mediainfo) if self.mediainfo else None
         dicts["target_directory"] = self.target_directory.model_dump() if self.target_directory else None
+        for key in ("episode_format", "episode_detail", "episode_offset", "episode_part"):
+            dicts.pop(key, None)
         return dicts
 
 
@@ -1103,6 +1110,19 @@ class TransferAdmissionRepository(Protocol):
         :param storage: 源文件存储标识
         :param src_path: 源文件规范路径
         :return: 既有任务标识；未准入时为 None
+        """
+        ...
+
+    def has_torrent_tasks(self, *, download_hash: str, downloader: Optional[str]) -> bool:
+        """
+        查询种子是否仍有未成功注销的持久任务，不受内存回放进度或租约状态限制。
+
+        失败及人工复核仍表示文件未确认整理成功，必须阻止写入已整理标签。
+        未指定下载器的旧记录保守匹配同 Hash；明确属于其他下载器的记录不阻断本实例。
+
+        :param download_hash: 下载任务的 Hash
+        :param downloader: 下载器实例名称；None 表示检查所有下载器
+        :return: 存在待处理、重试、复核或失败记录时为 True
         """
         ...
 
@@ -1229,6 +1249,23 @@ class TransferAdmissionRepository(Protocol):
         :param lease_token: 当前认领获得的有效租约令牌，用于拒绝过期执行者
         :param lease_seconds: 认领或续租后有效的租约时长，单位为秒
         :return: 延长租约后的任务；令牌失效或任务不存在时为 None
+        """
+        ...
+
+    def heartbeat_batch(
+            self,
+            *,
+            owner_id: str,
+            leases: Mapping[str, str],
+            lease_seconds: int,
+    ) -> set[str]:
+        """
+        在单次或分批短事务中为同一拥有者的多个未过期令牌批量续租。
+
+        :param owner_id: 当前整理进程或执行者标识
+        :param leases: 任务标识到当前租约令牌的映射
+        :param lease_seconds: 认领或续租后有效的租约时长，单位为秒
+        :return: 本次成功续租的任务标识集合
         """
         ...
 
