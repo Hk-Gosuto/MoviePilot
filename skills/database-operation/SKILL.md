@@ -1,6 +1,6 @@
 ---
 name: database-operation
-version: 23
+version: 24
 description: >-
   Use this skill when you need to inspect, query, maintain, or carefully modify
   the MoviePilot database. This skill uses the bundled scripts/mp-db.py helper,
@@ -166,7 +166,7 @@ and pass the flag only for an explicitly authorized repair.
 - Purpose: Stores Web Agent and messaging-channel session indexes, titles, previews, and message snapshots.
 - Useful queries: Tracing Agent history or context restoration by user, session, or update time.
 - Write boundary: Owned by the Agent conversation service; do not rewrite message JSON, counters, or ownership.
-- Columns: `id`, `session_id`, `client_session_id`, `user_id`, `username`, `channel`, `source`, `original_chat_id`, `title`, `preview`, `agent_messages`, `display_messages`, `message_count`, `created_at`, `updated_at`
+- Columns: `id`, `session_id`, `client_session_id`, `user_id`, `username`, `channel`, `source`, `original_chat_id`, `title`, `preview`, `agent_messages`, `display_messages`, `display_epoch`, `display_revision`, `history_key`, `history_protected`, `history_turns`, `history_pending_count`, `message_count`, `created_at`, `updated_at`
 
 ### `agentinvocation`
 - Purpose: Durable Agent write invocation identity and last observed outcome, including confirmed asynchronous submission.
@@ -256,7 +256,7 @@ and pass the flag only for an explicitly authorized repair.
 - Purpose: Stores the local index and canonical media identity projected from media-server libraries.
 - Useful queries: Checking library presence, server/library/path placement, and season information.
 - Write boundary: This is a rebuildable projection; writes and cleanup belong to media-server synchronization.
-- Columns: `id`, `server`, `library`, `item_id`, `item_type`, `title`, `original_title`, `year`, `media_source`, `media_id`, `path`, `seasoninfo`, `note`, `lst_mod_date`
+- Columns: `id`, `server`, `library`, `item_id`, `item_type`, `title`, `title_initial`, `original_title`, `year`, `media_source`, `media_id`, `path`, `seasoninfo`, `note`, `lst_mod_date`
 
 ### `message`
 - Purpose: Stores inbound and outbound messages, channels, content, attachments, users, and timestamps.
@@ -389,7 +389,7 @@ and pass the flag only for an explicitly authorized repair.
 - Purpose: Stores transfer source, destination, mode, media identity, download linkage, and outcome.
 - Useful queries: Reviewing success/failure history, destination paths, media classification, and download linkage.
 - Write boundary: Written by transfer settlement or the external registration API; never insert history rows directly. External rows preserve administrator audit and file verification evidence; actor_id is the authoritative identity and actor_name is a bounded display snapshot. Old rows have unknown origin.
-- Columns: `id`, `transfer_task_id`, `transfer_settlement_revision`, `origin`, `registration`, `src`, `src_storage`, `src_fileitem`, `dest`, `dest_storage`, `dest_fileitem`, `mode`, `type`, `media_category_id`, `category`, `classification_rule_id`, `classification_policy_revision`, `classification_source`, `title`, `year`, `media_source`, `media_id`, `music_type`, `total_tracks`, `audio_format`, `audio_lossless`, `bit_depth`, `sample_rate`, `bitrate`, `seasons`, `episodes`, `image`, `downloader`, `download_hash`, `status`, `errmsg`, `retry_count`, `auto_paused`, `failure_stage`, `recovery_action`, `cleanup_status`, `cleanup_error`, `date`, `files`, `episode_group`
+- Columns: `id`, `transfer_task_id`, `transfer_settlement_revision`, `origin`, `registration`, `src`, `src_storage`, `src_fileitem`, `dest`, `dest_storage`, `dest_fileitem`, `mode`, `type`, `media_category_id`, `category`, `classification_rule_id`, `classification_policy_revision`, `classification_source`, `title`, `year`, `media_source`, `media_id`, `music_type`, `total_tracks`, `audio_format`, `audio_lossless`, `bit_depth`, `sample_rate`, `bitrate`, `seasons`, `episodes`, `image`, `downloader`, `download_hash`, `status`, `errmsg`, `retry_count`, `auto_paused`, `failure_stage`, `recovery_action`, `cleanup_status`, `cleanup_error`, `date`, `files`, `episode_group`, `episode_format`, `episode_detail`, `episode_offset`, `episode_part`
 
 ### `transferpending`
 - Purpose: Durably stores pending transfer input, plans, checkpoints, leases, retries, manual review state, and one short-lived pending manual identity authorization.
@@ -431,7 +431,7 @@ and pass the flag only for an explicitly authorized repair.
 - Purpose: Stores workflow definitions, triggers, action graphs, execution context, and runtime state.
 - Useful queries: Inspecting scheduled/event workflows, pause state, current action, run count, and failures.
 - Write boundary: Create, modify, run, pause, or reset through the workflow API.
-- Columns: `id`, `name`, `description`, `timer`, `trigger_type`, `event_type`, `event_conditions`, `state`, `current_action`, `result`, `run_count`, `actions`, `flows`, `context`, `execution_config`, `execution_state`, `add_time`, `last_time`
+- Columns: `id`, `name`, `description`, `timer`, `trigger_type`, `event_type`, `event_conditions`, `state`, `definition_revision`, `current_action`, `result`, `run_count`, `actions`, `flows`, `context`, `execution_config`, `execution_state`, `add_time`, `last_time`
 
 ## Database Action Contract
 

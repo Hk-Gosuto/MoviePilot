@@ -25,6 +25,7 @@ from app.application.outbox import (
     OutboxLeaseLostError,
 )
 from app.application.subscription.activity import lifecycle_activity
+from app.application.subscription.cards import SubscriptionCandidate
 from app.application.subscription.contract import (
     AfterCommitEffect as TypedAfterCommitEffect,
 )
@@ -331,6 +332,26 @@ class TransactionalSubscriptionRepository(_TransactionalSubscriptionWriter):
     以独立短 Session 实现订阅查询、新增和历史查询端口。
     """
 
+    async def async_template_page(
+        self, *, page: int = 1, count: int = 20, media_type: str | None = None, keyword: str | None = None,
+        latest_only: bool = False,
+    ) -> tuple[builtins.list[SubscriptionSnapshot], int]:
+        """
+        在独立短异步会话中读取合并后的通知上下文页，不提交或修改历史。
+
+        :param page: 从一开始的页码
+        :param count: 每页记录上限
+        :param media_type: 可选媒体类型筛选
+        :param keyword: 可选字面包含关键词
+        :param latest_only: 仅查询最新一条，结果总数为零或一
+        :return: 脱离 ORM 的最新记录快照及去重后的总数
+        """
+        async with self._async_session() as session:
+            records, total = await SubscribeOper(session).async_template_page(
+                page=page, count=count, media_type=media_type, keyword=keyword, latest_only=latest_only,
+            )
+            return [_project_subscription(record) for record in records], total
+
     def _read(self, operation: Callable[[SubscribeOper], T]) -> T:
         """
         在独立同步 Session 中执行查询并投影快照。
@@ -607,6 +628,26 @@ class TransactionalSubscriptionHistoryRepository:
     以独立短 AsyncSession 实现 Agent 等后台入口的订阅历史查询。
     """
 
+    async def async_template_page(
+        self, *, page: int = 1, count: int = 20, media_type: str | None = None, keyword: str | None = None,
+        latest_only: bool = False,
+    ) -> tuple[builtins.list[SubscriptionHistorySnapshot], int]:
+        """
+        在独立短异步会话中读取合并后的通知上下文页，不提交或修改历史。
+
+        :param page: 从一开始的页码
+        :param count: 每页记录上限
+        :param media_type: 可选媒体类型筛选
+        :param keyword: 可选字面包含关键词
+        :param latest_only: 仅查询最新一条，结果总数为零或一
+        :return: 脱离 ORM 的最新记录快照及去重后的总数
+        """
+        async with self._async_session() as session:
+            records, total = await SubscribeHistoryOper(session).async_template_page(
+                page=page, count=count, media_type=media_type, keyword=keyword, latest_only=latest_only,
+            )
+            return [_project_history(record) for record in records], total
+
     def __init__(
         self,
         async_session: Callable[[], AbstractAsyncContextManager[AsyncSession]],
@@ -691,6 +732,25 @@ class SessionSubscriptionRepository:
     """
     复用调用方 Session，负责订阅查询投影和暂存且不提交。
     """
+
+    async def async_template_page(
+        self, *, page: int = 1, count: int = 20, media_type: str | None = None, keyword: str | None = None,
+        latest_only: bool = False,
+    ) -> tuple[builtins.list[SubscriptionSnapshot], int]:
+        """
+        在调用方异步会话中读取合并后的通知上下文页，不提交或修改历史。
+
+        :param page: 从一开始的页码
+        :param count: 每页记录上限
+        :param media_type: 可选媒体类型筛选
+        :param keyword: 可选字面包含关键词
+        :param latest_only: 仅查询最新一条，结果总数为零或一
+        :return: 脱离 ORM 的最新记录快照及去重后的总数
+        """
+        records, total = await self._async_repository().async_template_page(
+            page=page, count=count, media_type=media_type, keyword=keyword, latest_only=latest_only,
+        )
+        return [_project_subscription(record) for record in records], total
 
     def __init__(self, session: Session | AsyncSession) -> None:
         """
@@ -900,6 +960,22 @@ class SessionSubscriptionRepository:
             state=state,
             username=username,
             mtype=mtype, owner_identity=owner_identity,
+        )
+
+    async def async_card_subscriptions(
+        self, media_ids: set[str], titles: set[str], *, username: Optional[str], owner_identity: Optional[str],
+    ) -> builtins.list[SubscriptionCandidate]:
+        """
+        复用请求会话一次读取当前用户可见的卡片候选，不投影完整订阅快照。
+
+        :param media_ids: 批内媒体和已知别名标识
+        :param titles: 影视提示回退标题
+        :param username: 旧主体的用户名，管理员传 None
+        :param owner_identity: 已认证主体的稳定身份
+        :return: 已过滤归属的轻量候选
+        """
+        return await self._async_repository().async_card_subscriptions(
+            media_ids, titles, username=username, owner_identity=owner_identity,
         )
 
     async def async_list_by_media_identity(
@@ -1242,6 +1318,25 @@ class SessionSubscriptionHistoryRepository:
     """
     复用请求 AsyncSession 的订阅历史查询与删除适配器。
     """
+
+    async def async_template_page(
+        self, *, page: int = 1, count: int = 20, media_type: str | None = None, keyword: str | None = None,
+        latest_only: bool = False,
+    ) -> tuple[builtins.list[SubscriptionHistorySnapshot], int]:
+        """
+        在调用方异步会话中读取合并后的通知上下文页，不提交或修改历史。
+
+        :param page: 从一开始的页码
+        :param count: 每页记录上限
+        :param media_type: 可选媒体类型筛选
+        :param keyword: 可选字面包含关键词
+        :param latest_only: 仅查询最新一条，结果总数为零或一
+        :return: 脱离 ORM 的最新记录快照及去重后的总数
+        """
+        records, total = await self._repository.async_template_page(
+            page=page, count=count, media_type=media_type, keyword=keyword, latest_only=latest_only,
+        )
+        return [_project_history(record) for record in records], total
 
     def __init__(self, session: AsyncSession) -> None:
         """
