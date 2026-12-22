@@ -503,6 +503,31 @@ class AsyncDownloadHistoryQueryRepository(Protocol):
     下载历史只读用例需要的最小异步持久化端口。
     """
 
+    async def async_template_page(
+        self, *, page: int = 1, count: int = 20, media_type: str | None = None, keyword: str | None = None,
+        latest_only: bool = False,
+    ) -> tuple[list[DownloadHistorySnapshot], int]:
+        """
+        管理员通知选择器在数据库分页前按媒体身份合并，只返回每组最新记录。
+
+        :param page: 从一开始的页码
+        :param count: 每页记录上限
+        :param media_type: 电影、电视剧或音乐；省略表示全部
+        :param keyword: 标题或种子名的字面包含检索
+        :param latest_only: 仅查询最新一条，结果总数为零或一
+        :return: 当前页的会话外快照和去重后的精确总数
+        """
+        ...
+
+    async def async_get(self, history_id: int) -> Optional[DownloadHistorySnapshot]:
+        """
+        按稳定主键读取单条历史。
+
+        :param history_id: 下载历史主键
+        :return: 历史快照；不存在时为空
+        """
+        ...
+
     async def async_list_by_page(
         self, page: int = 1, count: int = 30, *, username: str | None = None, owner_identity: str | None = None,
     ) -> list[DownloadHistorySnapshot]:
@@ -547,6 +572,10 @@ class ManualTransferHistory:
     :param seasons: 已识别的季号或季范围文本
     :param episodes: 识别出的集号或集范围文本
     :param episode_group: 当前媒体使用的剧集组标识
+    :param episode_format: 手动整理使用的集数定位模板
+    :param episode_detail: 手动整理指定的集数
+    :param episode_offset: 手动整理使用的集数偏移表达式
+    :param episode_part: 手动整理指定的分段标识
     """
 
     id: int
@@ -563,6 +592,10 @@ class ManualTransferHistory:
     seasons: Optional[str]
     episodes: Optional[str]
     episode_group: Optional[str]
+    episode_format: Optional[str]
+    episode_detail: Optional[str]
+    episode_offset: Optional[str]
+    episode_part: Optional[str]
 
 
 class TransferHistoryLookupRepository(Protocol):
@@ -619,6 +652,10 @@ class TransferHistoryLookupService:
             seasons=record.seasons,
             episodes=record.episodes,
             episode_group=record.episode_group,
+            episode_format=getattr(record, "episode_format", None),
+            episode_detail=getattr(record, "episode_detail", None),
+            episode_offset=getattr(record, "episode_offset", None),
+            episode_part=getattr(record, "episode_part", None),
         )
 
 
@@ -639,6 +676,32 @@ class HistoryQueryService:
         self._download_repository = download_repository
         self._transfer_repository = transfer_repository
 
+    async def list_template_records(
+        self, *, transfer: bool = False, page: int = 1, count: int = 20,
+        media_type: str | None = None, keyword: str | None = None,
+        latest_only: bool = False,
+    ) -> tuple[list[DownloadHistory | TransferHistory], int]:
+        """
+        管理员选择器查询合并后的下载或成功整理记录，不改变普通历史页。
+
+        :param transfer: 是否查询成功整理；否则查询下载历史
+        :param page: 从一开始的页码
+        :param count: 每页记录上限
+        :param media_type: 可选电影、电视剧或音乐筛选
+        :param keyword: 标题或下载种子名的字面包含检索
+        :param latest_only: 仅查询最新一条，结果总数为零或一
+        :return: 每组最新记录的公开 DTO 和去重后的总数
+        """
+        if transfer:
+            transfers, total = await self._transfer_repository.async_template_page(
+                page=page, count=count, media_type=media_type, keyword=keyword, latest_only=latest_only,
+            )
+            return [TransferHistory.model_validate(record) for record in transfers], total
+        downloads, total = await self._download_repository.async_template_page(
+            page=page, count=count, media_type=media_type, keyword=keyword, latest_only=latest_only,
+        )
+        return [DownloadHistory.model_validate(record) for record in downloads], total
+
     async def list_download(
         self,
         *,
@@ -653,6 +716,16 @@ class HistoryQueryService:
         filters = _download_filters(username, owner_identity)
         records = await self._download_repository.async_list_by_page(page, count, **filters)
         return [DownloadHistory.model_validate(record) for record in records]
+
+    async def get_download(self, history_id: int) -> Optional[DownloadHistory]:
+        """
+        按主键提供下载历史公开投影。
+
+        :param history_id: 下载历史主键
+        :return: 公开历史 DTO；不存在时为空
+        """
+        record = await self._download_repository.async_get(history_id)
+        return DownloadHistory.model_validate(record) if record else None
 
     async def count_download(self, *, username: str | None = None, owner_identity: str | None = None) -> int:
         """
@@ -753,6 +826,10 @@ def add_transfer_success(
     transferinfo: TransferInfo,
     downloader: Optional[str] = None,
     download_hash: Optional[str] = None,
+    episode_format: Optional[str] = None,
+    episode_detail: Optional[str] = None,
+    episode_offset: Optional[str] = None,
+    episode_part: Optional[str] = None,
     transfer_history_oper: Optional[TransferHistoryReplacePort] = None,
 ) -> TransferHistorySnapshot:
     """
@@ -764,6 +841,10 @@ def add_transfer_success(
     :param transferinfo: 整理结果
     :param downloader: 下载器
     :param download_hash: 种子 hash
+    :param episode_format: 手动整理的集数定位模板
+    :param episode_detail: 手动整理的指定集数
+    :param episode_offset: 手动整理的集数偏移表达式
+    :param episode_part: 手动整理的分段标识
     :param transfer_history_oper: 兼容旧关键字的暂存端口，未传时使用组合根仓储
     :return: 落库后的整理记录
     """
@@ -776,6 +857,10 @@ def add_transfer_success(
         transferinfo=transferinfo,
         downloader=downloader,
         download_hash=download_hash,
+        episode_format=episode_format,
+        episode_detail=episode_detail,
+        episode_offset=episode_offset,
+        episode_part=episode_part,
     )
     return repository.replace(TransferHistoryWrite(**fields))
 
@@ -790,6 +875,10 @@ def add_transfer_fail(
     download_hash: Optional[str] = None,
     retry_count: Optional[int] = None,
     auto_paused: bool = False,
+    episode_format: Optional[str] = None,
+    episode_detail: Optional[str] = None,
+    episode_offset: Optional[str] = None,
+    episode_part: Optional[str] = None,
     transfer_history_oper: Optional[TransferHistoryReplacePort] = None,
 ) -> TransferHistorySnapshot:
     """
@@ -807,6 +896,10 @@ def add_transfer_fail(
     :param download_hash: 种子 hash
     :param retry_count: 当前文件版本累计失败次数
     :param auto_paused: 是否已达到自动整理暂停阈值
+    :param episode_format: 手动整理的集数定位模板
+    :param episode_detail: 手动整理的指定集数
+    :param episode_offset: 手动整理的集数偏移表达式
+    :param episode_part: 手动整理的分段标识
     :param transfer_history_oper: 兼容旧关键字的暂存端口，未传时使用组合根仓储
     :return: 落库后的整理记录
     """
@@ -821,5 +914,9 @@ def add_transfer_fail(
         download_hash=download_hash,
         retry_count=retry_count,
         auto_paused=auto_paused,
+        episode_format=episode_format,
+        episode_detail=episode_detail,
+        episode_offset=episode_offset,
+        episode_part=episode_part,
     )
     return repository.replace(TransferHistoryWrite(**fields))
